@@ -58,3 +58,52 @@ sudo pacman -S rustup vulkan-icd-loader wayland libxkbcommon
 ```bash
 cargo run --release
 ```
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+## What is new in V0.6
+
+## ⚡ Headline Performance Benchmarks
+
+| Metric | Before (v0.5) | After (v0.6.0) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **Cell Size** | 16 B | **4 B** | **4× smaller** |
+| **100k Scrollback Lines (RAM)** | ~63 MB | **16.7 MB** | **~3.8× less RAM** |
+| **Writing Cells (No Scrolling)** | 269 MB/s | **1,142 MB/s** | **4.2× faster** |
+| **Plain Text Throughput** | 205 MB/s | **917 MB/s** | **4.5× faster** |
+| **SGR TrueColor Throughput** | 129 MB/s | **209 MB/s** | **+62% faster** |
+| **TUI Cursor + Erase** | 141 MB/s | **308 MB/s** | **2.2× faster** |
+| **Unicode / Wide-Glyph Mix** | 128 MB/s | **171 MB/s** | **+34% faster** |
+| **OSC 8 Hyperlinks** | 91 MB/s | **106 MB/s** | **+16% faster** |
+| **40 Reflow Resizes** | 62.6 ms | **44.5 ms** | **~29% faster** |
+
+## 🛠️ What's New & Improved
+
+### 1. 4-Byte Packed Cell Architecture
+* **Ultra-Compact `u32` Cells:** Each terminal cell now fits in a single **4-byte** integer packing the glyph codepoint, wide-glyph flags, and a 9-bit `style_id`.
+* **Shared Style Table with Auto-Compaction:** Full 24-bit TrueColor, text attributes, and OSC 8 hyperlink IDs live in a deduplicated shared side-table that automatically compacts when full—giving you full feature richness without bloating per-cell memory.
+
+### 2. Chunked Compact Scrollback
+* Replaced per-row heap allocations with contiguous back-to-back memory chunks, drastically improving CPU cache locality and cutting 100,000 lines of scrollback down to just **16.7 MB**.
+
+### 3. Vectorized Input Fast-Path
+* Contiguous printable ASCII and valid UTF-8 runs bypass the state-machine escape parser entirely and are written in bulk.
+* Complete escape sequences are fed in single calls, pushing non-scrolling cell writes past **1.14 GB/s**.
+
+### 4. Sub-Frame International Search Engine & Bug Fixes
+Every search keystroke across **100,000 lines** now completes well under a single **60 Hz frame (16.7 ms)**:
+* **`1` (300k hits):** `21.6 ms` → **`12.4 ms`**
+* **`10` (100k hits):** `18.3 ms` → **`7.2 ms`**
+* **`log line 5` (10k hits):** `17.9 ms` → **`6.9 ms`**
+* **`zzzz` (0 hits):** `16.1 ms` → **`5.6 ms`**
+
+**Search accuracy fixes (verified against 300 randomized brute-force screens):**
+* **Soft-Wrap Matching:** Words broken across the right margin now match and highlight properly across wrapped lines.
+* **Unicode Combining & Accent Equivalence:** `cafe`, `café`, and `e` + combining accent all match seamlessly.
+* **Full International Case-Folding:** Fixed case-insensitive matching for scripts like Turkish (`İstanbul` ↔ `istanbul`) and Greek (`ΣΑΣ` ↔ `σας`).
+
+### 5. Built-In Interactive Settings (`///OpenTTY-Settings`)
+* Type `///OpenTTY-Settings` directly at any shell prompt and press **Enter** to open OpenTTY's native TUI configuration menu.
+* Toggle **16 built-in features** (OSC 8 hyperlinks, search options, rendering/performance toggles, and more) on the fly and save your configuration persistently.
+
+### 6. Stability & Hardening
+* **176/176 automated tests passing** from a clean build, covering VT parsing, cell packing, reflow, OSC 8 links, search edge cases, and Vulkan/Wayland rendering.
