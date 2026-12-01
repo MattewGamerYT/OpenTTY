@@ -40,6 +40,7 @@ pub enum PointerAction {
         x: f64,
         y: f64,
     },
+    Leave,
 }
 
 #[derive(Debug, Clone)]
@@ -331,7 +332,7 @@ impl WaylandApp {
     }
 
     pub fn take_pending_drops(&mut self, shell_quote_paths: bool) -> Vec<DropPayload> {
-        let drops: Vec<_> = self.state.pending_drops.drain(..).collect();
+        let drops: Vec<_> = std::mem::take(&mut self.state.pending_drops);
         let mut payloads = Vec::new();
 
         for (offer, mimes) in drops {
@@ -584,13 +585,13 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandState {
             }
             wl_data_offer::Event::SourceActions {
                 source_actions: WEnum::Value(source_actions),
-            } => {
+            }
                 if offer.version() >= 3
                     && state
                         .dnd_offer
                         .as_ref()
                         .is_some_and(|cur| cur.id() == offer.id())
-                {
+                => {
                     let supported = wl_data_device_manager::DndAction::Copy
                         | wl_data_device_manager::DndAction::Move
                         | wl_data_device_manager::DndAction::Ask;
@@ -609,7 +610,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandState {
                     };
                     offer.set_actions(chosen, preferred);
                 }
-            }
             _ => {}
         }
     }
@@ -931,6 +931,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.scroll_accum = 0.0;
+                state.pending_pointer_actions.push(PointerAction::Leave);
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),

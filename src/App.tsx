@@ -8,12 +8,21 @@ import glyphWgsl from '../shaders/glyph.wgsl?raw';
 import readmeMd from '../README.md?raw';
 import mainRs from './main.rs?raw';
 import configRs from './config.rs?raw';
+import openerRs from './opener.rs?raw';
 import ptyRs from './pty.rs?raw';
+import settingsRs from './settings.rs?raw';
+import shellRs from './shell.rs?raw';
 import fontModRs from './font/mod.rs?raw';
 import termModRs from './terminal/mod.rs?raw';
+import termCellRs from './terminal/cell.rs?raw';
 import termColorRs from './terminal/color.rs?raw';
+import termComposeRs from './terminal/compose.rs?raw';
 import termGridRs from './terminal/grid.rs?raw';
+import termLinksRs from './terminal/links.rs?raw';
 import termParserRs from './terminal/parser.rs?raw';
+import termScrollbackRs from './terminal/scrollback.rs?raw';
+import termSearchRs from './terminal/search.rs?raw';
+import termTestAuditRs from './terminal/test_audit.rs?raw';
 import waylandModRs from './wayland/mod.rs?raw';
 import waylandInputRs from './wayland/input.rs?raw';
 import waylandClipboardRs from './wayland/clipboard.rs?raw';
@@ -33,7 +42,7 @@ const SOURCE_FILES: SourceFile[] = [
   {
     path: 'Cargo.toml',
     subsystem: 'Build',
-    summary: 'Rust edition 2024 manifest with ash, wayland-client, xkbcommon, nix, vte, and fontdue.',
+    summary: 'Rust edition 2024 manifest with ash, wayland-client, xkbcommon, nix, vte, unicode-width, and fontdue.',
     content: cargoToml,
   },
   {
@@ -57,19 +66,37 @@ const SOURCE_FILES: SourceFile[] = [
   {
     path: 'src/main.rs',
     subsystem: 'Core',
-    summary: 'Zero-busy-loop poll event loop coordinating Wayland, Vulkan, xkbcommon, and Fish PTY.',
+    summary: 'Zero-busy-loop poll event loop coordinating Wayland, Vulkan, Search, Settings UI, and PTY.',
     content: mainRs,
   },
   {
     path: 'src/config.rs',
     subsystem: 'Core',
-    summary: 'Defaults and optional ~/.config/opentty/opentty.conf loader for fonts, cursor, clipboard, mouse, and Breeze palette.',
+    summary: 'Defaults and optional ~/.config/opentty/opentty.conf loader with CoreFeatures mapping.',
     content: configRs,
+  },
+  {
+    path: 'src/settings.rs',
+    subsystem: 'Core',
+    summary: 'CoreFeatures gates, interactive ///OpenTTY-Settings UI, and safe opentty.conf upsert.',
+    content: settingsRs,
+  },
+  {
+    path: 'src/shell.rs',
+    subsystem: 'Core',
+    summary: 'Login & foreground shell detection (/proc + /etc/passwd) for OPENTTY_SHELL and line erase.',
+    content: shellRs,
+  },
+  {
+    path: 'src/opener.rs',
+    subsystem: 'Core',
+    summary: 'Safe detached xdg-open launcher for Ctrl+clicked terminal hyperlinks.',
+    content: openerRs,
   },
   {
     path: 'src/pty.rs',
     subsystem: 'Core',
-    summary: 'Non-blocking openpty backend with queued POLLOUT writes, xterm-256color/truecolor env, and TIOCSWINSZ SIGWINCH.',
+    summary: 'Non-blocking openpty backend with clean Linux EIO EOF handling, POLLOUT writes, and TIOCSWINSZ.',
     content: ptyRs,
   },
   {
@@ -87,7 +114,7 @@ const SOURCE_FILES: SourceFile[] = [
   {
     path: 'src/wayland/input.rs',
     subsystem: 'Wayland',
-    summary: 'xkbcommon keymap loading, repeat timer, Ctrl+Shift+C/V, font zoom, and CSI/SS3/UTF-8 key encoding.',
+    summary: 'xkbcommon keymap loading, repeat timer, Ctrl+Shift+C/V/F, font zoom, and CSI/SS3/UTF-8 key encoding.',
     content: waylandInputRs,
   },
   {
@@ -99,7 +126,7 @@ const SOURCE_FILES: SourceFile[] = [
   {
     path: 'src/vulkan/mod.rs',
     subsystem: 'Vulkan',
-    summary: 'ash Vulkan renderer with VK_KHR_wayland_surface and single vkCmdDraw instancing.',
+    summary: 'ash Vulkan renderer with per-image render_finished semaphores, ResolvedStyle cache, overlays, and single vkCmdDraw instancing.',
     content: vulkanModRs,
   },
   {
@@ -123,19 +150,49 @@ const SOURCE_FILES: SourceFile[] = [
   {
     path: 'src/terminal/mod.rs',
     subsystem: 'Terminal',
-    summary: 'Primary/alternate screen manager and vte::Parser wrapper.',
+    summary: 'Primary/alternate screen manager and conservative ground-state ASCII/UTF-8 fast path.',
     content: termModRs,
+  },
+  {
+    path: 'src/terminal/cell.rs',
+    subsystem: 'Terminal',
+    summary: 'Compact 4-byte packed Cell and 512-entry interned StyleTable with GC and nearest-color fallback.',
+    content: termCellRs,
+  },
+  {
+    path: 'src/terminal/scrollback.rs',
+    subsystem: 'Terminal',
+    summary: 'Chunked 256 KiB contiguous scrollback buffer with 8-byte packed row index.',
+    content: termScrollbackRs,
   },
   {
     path: 'src/terminal/grid.rs',
     subsystem: 'Terminal',
-    summary: 'Scrollback ring buffer, DECSTBM scroll regions, cursor wrap, and grid resize.',
+    summary: 'DECSTBM scroll regions, soft-wrap reflow, wide glyphs, combining marks, and fast ASCII runs.',
     content: termGridRs,
+  },
+  {
+    path: 'src/terminal/compose.rs',
+    subsystem: 'Terminal',
+    summary: 'Precomposed Unicode combining character folding table.',
+    content: termComposeRs,
+  },
+  {
+    path: 'src/terminal/links.rs',
+    subsystem: 'Terminal',
+    summary: 'OSC 8 hyperlink table, safe URI scheme filter, and plain http(s) URL detector.',
+    content: termLinksRs,
+  },
+  {
+    path: 'src/terminal/search.rs',
+    subsystem: 'Terminal',
+    summary: 'Case/accent-insensitive scrollback & viewport search across wrapped lines and wide glyphs.',
+    content: termSearchRs,
   },
   {
     path: 'src/terminal/parser.rs',
     subsystem: 'Terminal',
-    summary: 'vte::Perform CSI, OSC title, SGR 256-color/truecolor, and DSR/DA1 replies.',
+    summary: 'vte::Perform CSI, OSC 0/2/4/8/10/11/12/52, XTVERSION, DECSTR, SGR colon/semicolon colors.',
     content: termParserRs,
   },
   {
@@ -143,6 +200,12 @@ const SOURCE_FILES: SourceFile[] = [
     subsystem: 'Terminal',
     summary: 'xterm-256color palette and 24-bit RGB to packed RGBA8 resolution.',
     content: termColorRs,
+  },
+  {
+    path: 'src/terminal/test_audit.rs',
+    subsystem: 'Terminal',
+    summary: 'Fuzzing, fast-path equivalence, 4-byte cell, scrollback, search, and OSC 8 test suite.',
+    content: termTestAuditRs,
   },
   {
     path: 'README.md',

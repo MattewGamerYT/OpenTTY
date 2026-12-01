@@ -1,6 +1,9 @@
 mod config;
+mod opener;
 mod font;
 mod pty;
+mod settings;
+mod shell;
 mod terminal;
 mod vulkan;
 mod wayland;
@@ -38,6 +41,7 @@ fn compute_grid_dims(
     (cols, rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn logical_to_cell(
     logical_x: f64,
     logical_y: f64,
@@ -111,7 +115,7 @@ fn min_timeout(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
-    let config = Config::load();
+    let mut config = Config::load();
     let mut manual_zoom = false;
 
     // Load font at 1.0 scale first to determine clean initial logical window dimensions.
@@ -158,6 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (wl_display, wl_surface) = wayland.raw_handles();
     let mut renderer = VulkanRenderer::new(wl_display, wl_surface, phys_w, phys_h)?;
 
+    let launch_shell = shell::classify(&config.shell);
     let mut pty = Pty::spawn(
         &config.shell,
         cols,
@@ -172,6 +177,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.scrollback_lines,
         config.cursor_style,
     );
+    terminal.term.apply_features(config.core_features());
+    terminal.term.theme_fg = config.default_fg;
+    terminal.term.theme_bg = config.default_bg;
+    terminal.term.theme_cursor = config.cursor_color;
     terminal.term.set_pixel_size(
         phys_w.min(u16::MAX as u32) as u16,
         phys_h.min(u16::MAX as u32) as u16,
@@ -185,6 +194,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor_blink_on = true;
     let mut last_blink_toggle = Instant::now();
     let mut pending_font_resize = false;
+    let mut settings_ui = settings::SettingsUi::default();
+    let mut magic_line = settings::MagicLine::default();
+    let mut hover_cell: Option<(usize, usize)> = None;
+    let mut ctrl_held = false;
 
     // Clear initial flags so first frame renders immediately.
     wayland.state.size_changed = false;
@@ -195,7 +208,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if wayland.state.should_close {
             break;
         }
+        if pty.is_eof() {
+            break;
+        }
         if let Ok(Some(_status)) = pty.try_wait() {
+            // Child is gone: pull whatever output is still buffered so the last lines are not lost,
+            // then render one final frame before leaving.
+            drain_pty(&mut pty, &mut terminal, &mut pty_buf)?;
             break;
         }
 
@@ -208,7 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if config.cursor_blink
                 && focused
-                && terminal.term.active_grid().cursor.visible
+                && terminal.term.cursor_visible
                 && terminal.term.active_grid().scroll_offset == 0
             {
                 let blink_interval = Duration::from_millis(config.cursor_blink_ms);
@@ -318,6 +337,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Handle dropped files, folders, or text from Wayland drag-and-drop.
         for drop in wayland.take_pending_drops(config.shell_quote_dropped_paths) {
+            if settings_ui.open {
+                continue;
+            }
             match drop {
                 DropPayload::Paths(paths) => {
                     terminal.term.clear_selection();
@@ -335,13 +357,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Handle pointer selection, mouse reporting, and scroll wheel events.
-        let pointer_actions: Vec<_> = wayland.state.pending_pointer_actions.drain(..).collect();
+        let pointer_actions: Vec<_> = std::mem::take(&mut wayland.state.pending_pointer_actions);
         if !pointer_actions.is_empty() {
             let current_scale = wayland.state.scale_factor();
             let m = font.metrics();
             let term_cols = terminal.term.cols();
             let term_rows = terminal.term.rows();
             let shift_held = wayland.state.xkb.is_shift_active();
+            let ctrl_now = wayland.state.xkb.is_ctrl_active();
+            let alt_now = wayland.state.xkb.is_alt_active();
             let forward_mouse =
                 terminal.term.mouse_reporting_active() && config.mouse_reporting && !shift_held;
 
@@ -382,6 +406,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                                 let _ = pty.queue_write(&seq);
                             }
+                        } else if button == BTN_LEFT && settings_ui.open {
+                            // clicks do nothing while the settings screen is open
+                        } else if button == BTN_LEFT && ctrl_now && !alt_now && config.hyperlinks {
+                            if pressed
+                                && let Some((uri, _)) =
+                                    terminal.term.link_at(col, row, config.detect_plain_urls)
+                                && let Err(e) = opener::open_url(&uri)
+                            {
+                                log::warn!("open link failed: {e}");
+                            }
+                        } else if button == BTN_LEFT
+                            && alt_now
+                            && !ctrl_now
+                            && !shift_held
+                            && config.alt_click_moves_cursor
+                        {
+                            if pressed {
+                                left_mouse_down = false;
+                                terminal.term.clear_selection();
+                                if let Some(bytes) = terminal.term.alt_click_move_bytes(col, row) {
+                                    let _ = pty.queue_write(&bytes);
+                                    cursor_blink_on = true;
+                                    last_blink_toggle = Instant::now();
+                                }
+                            }
                         } else if button == BTN_LEFT {
                             if pressed {
                                 left_mouse_down = true;
@@ -411,6 +460,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             term_cols,
                             term_rows,
                         );
+                        if hover_cell != Some((col, row)) {
+                            hover_cell = Some((col, row));
+                            if ctrl_held {
+                                wayland.state.needs_redraw = true;
+                            }
+                        }
                         if forward_mouse {
                             let should_report = match terminal.term.mouse_mode {
                                 MouseMode::AnyEvent => true,
@@ -434,7 +489,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     PointerAction::Scroll { steps, x, y } => {
-                        if forward_mouse {
+                        if settings_ui.open {
+                            settings_ui.move_by(-steps);
+                            wayland.state.needs_redraw = true;
+                        } else if forward_mouse {
                             let (col, row) = logical_to_cell(
                                 x,
                                 y,
@@ -478,23 +536,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .scroll_view(steps * config.scroll_lines_per_step);
                         }
                     }
+                    PointerAction::Leave => {
+                        if hover_cell.take().is_some() && ctrl_held {
+                            wayland.state.needs_redraw = true;
+                        }
+                    }
                 }
             }
         }
 
         // Handle keyboard & scroll actions + active key repeat.
+        let mut repeat_from_hold = false;
         if let Some(repeat_action) = wayland
             .state
             .xkb
             .poll_repeat(terminal.term.application_cursor_keys)
         {
             wayland.state.pending_key_actions.push(repeat_action);
+            repeat_from_hold = true;
         }
 
-        let key_actions: Vec<_> = wayland.state.pending_key_actions.drain(..).collect();
-        for action in key_actions {
+        let key_actions: Vec<_> = std::mem::take(&mut wayland.state.pending_key_actions);
+        let mut queue: std::collections::VecDeque<KeyAction> = key_actions.into();
+        while let Some(action) = queue.pop_front() {
+            let mut pending_enter = false;
             match action {
+                // The settings screen owns the keyboard while it is open.
+                KeyAction::WritePty(bytes) if settings_ui.open => {
+                    // Holding Space/Enter must not flip a setting back and forth: ignore auto-repeat
+                    // for toggles (navigation keys still repeat).
+                    let is_toggle = matches!(bytes.as_slice(), [b' '] | [b'\r']);
+                    if !(repeat_from_hold && is_toggle) {
+                        let prev_auto_zoom = config.auto_zoom;
+                        handle_settings_input(&mut settings_ui, &mut config, &mut terminal.term, &bytes);
+                        if !prev_auto_zoom && config.auto_zoom {
+                            manual_zoom = false;
+                            pending_font_resize = true;
+                        }
+                    }
+                    wayland.state.needs_redraw = true;
+                }
+                KeyAction::ScrollLines(delta) if settings_ui.open => {
+                    settings_ui.move_by(if delta > 0 { -1 } else { 1 });
+                    wayland.state.needs_redraw = true;
+                }
+                KeyAction::Find | KeyAction::FindPrev | KeyAction::Copy | KeyAction::Paste
+                    if settings_ui.open => {}
+                KeyAction::Find if !config.search_enabled => {}
+                KeyAction::WritePty(bytes) if terminal.term.search.active => {
+                    handle_search_input(&mut terminal.term, &bytes);
+                }
+                KeyAction::Find => {
+                    if terminal.term.search.active {
+                        terminal.term.search_step(true);
+                    } else {
+                        terminal.term.search.open();
+                        terminal.term.search_refresh();
+                    }
+                }
+                KeyAction::FindPrev => {
+                    if terminal.term.search.active {
+                        terminal.term.search_step(false);
+                    } else if settings_ui.open {
+                        // ignored while the settings screen is open
+                    } else {
+                        // Outside search Shift+Enter behaves exactly like Enter (including the
+                        // `///OpenTTY-Settings` shortcut).
+                        pending_enter = true;
+                    }
+                }
                 KeyAction::WritePty(bytes) => {
+                    // Typing `///OpenTTY-Settings` + Enter opens the settings screen (primary screen only,
+                    // never inside vim/less/etc.).
+                    if terminal.term.is_alt_screen() {
+                        magic_line.clear();
+                    } else if let settings::MagicResult::Trigger { typed_chars } = magic_line.feed(&bytes) {
+                        // Wipe the typed line with the key sequence of the shell actually at the
+                        // prompt (a nested `zsh` inside bash is detected too).
+                        let kind = pty.foreground_shell().unwrap_or(launch_shell);
+                        let _ = pty.queue_write(&kind.erase_typed_line(typed_chars));
+                        settings_ui.open();
+                        terminal.term.clear_selection();
+                        wayland.state.needs_redraw = true;
+                        continue;
+                    }
                     terminal.term.clear_selection();
                     let _ = pty.queue_write(&bytes);
                     cursor_blink_on = true;
@@ -509,6 +634,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .selected_text(config.strip_trailing_spaces_on_copy)
                     {
                         wayland.set_clipboard(&text);
+                    }
+                }
+                KeyAction::Paste if terminal.term.search.active => {
+                    if let Some(text) = wayland.read_clipboard_text() {
+                        for c in text.chars().filter(|c| !c.is_control()) {
+                            terminal.term.search.push_char(c);
+                        }
+                        terminal.term.search_refresh();
                     }
                 }
                 KeyAction::Paste => {
@@ -545,6 +678,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pending_font_resize = true;
                     }
                 }
+            }
+            if pending_enter {
+                queue.push_front(KeyAction::WritePty(b"\r".to_vec()));
             }
         }
 
@@ -624,7 +760,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if config.cursor_blink
             && focused
-            && terminal.term.active_grid().cursor.visible
+            && terminal.term.cursor_visible
             && terminal.term.active_grid().scroll_offset == 0
             && last_blink_toggle.elapsed() >= Duration::from_millis(config.cursor_blink_ms)
         {
@@ -634,6 +770,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let cursor_blink_visible = !config.cursor_blink || !focused || cursor_blink_on;
+
+        // Ctrl+hover underlines the link under the pointer.
+        let ctrl_now = wayland.state.xkb.is_ctrl_active();
+        if ctrl_now != ctrl_held {
+            ctrl_held = ctrl_now;
+            wayland.state.needs_redraw = true;
+        }
+        let mut overlay = vulkan::Overlay::default();
+        if ctrl_held
+            && config.hyperlinks
+            && !settings_ui.open
+            && let Some((col, row)) = hover_cell
+            && let Some((_, span)) = terminal.term.link_at(col, row, config.detect_plain_urls)
+        {
+            overlay.hover_link = Some((span.row, span.start_col, span.end_col));
+        }
+        if settings_ui.open {
+            overlay.panel = Some(build_settings_panel(&mut settings_ui, &config, terminal.term.rows()));
+        }
 
         // Frame-callback driven Vulkan rendering: only draw when dirty, compositor ready, and not inside ?2026 sync block.
         let dirty = wayland.state.needs_redraw || terminal.term.dirty;
@@ -645,6 +800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &config,
                 current_scale,
                 cursor_blink_visible,
+                &overlay,
                 || wayland.prepare_frame_commit(),
             )?;
 
@@ -660,6 +816,104 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Keyboard handling while the settings screen is open.
+fn handle_settings_input(
+    ui: &mut settings::SettingsUi,
+    config: &mut Config,
+    term: &mut crate::terminal::Terminal,
+    bytes: &[u8],
+) {
+    match bytes {
+        [0x1B] | [b'q'] => ui.close(),
+        [0x1B, b'[', b'A'] | [0x1B, b'O', b'A'] | [b'k'] => ui.move_by(-1),
+        [0x1B, b'[', b'B'] | [0x1B, b'O', b'B'] | [b'j'] => ui.move_by(1),
+        [0x1B, b'[', b'H'] | [0x1B, b'O', b'H'] => ui.selected = 0,
+        [0x1B, b'[', b'F'] | [0x1B, b'O', b'F'] => ui.selected = settings::ITEMS.len() - 1,
+        [b' '] | [b'\r'] => {
+            let item = ui.toggle(config);
+            term.apply_features(config.core_features());
+            ui.status = match save_setting(item.key, (item.get)(config)) {
+                Ok(()) => format!("{} = {} (saved)", item.key, (item.get)(config)),
+                Err(e) => format!("changed for this session only: {e}"),
+            };
+        }
+        _ => {}
+    }
+    term.dirty = true;
+}
+
+/// Persists one toggle into the user's config file, keeping comments and other keys.
+fn save_setting(key: &str, value: bool) -> Result<(), String> {
+    let path = config::config_file_path().ok_or("no config directory")?;
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = settings::upsert_bool_keys(&existing, &[(key, value)]);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Write to a temp file and rename, so a crash never leaves a half-written config.
+    let tmp = path.with_extension("conf.tmp");
+    std::fs::write(&tmp, updated).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn build_settings_panel(ui: &mut settings::SettingsUi, config: &Config, rows: usize) -> vulkan::Panel {
+    // title + footer + status take 3 rows; the rest shows items.
+    let visible = rows.saturating_sub(3).clamp(1, settings::ITEMS.len());
+    ui.ensure_visible(visible);
+    let mut lines = Vec::with_capacity(visible);
+    for (i, item) in settings::ITEMS.iter().enumerate().skip(ui.scroll).take(visible) {
+        let on = (item.get)(config);
+        let mark = if on { "[x]" } else { "[ ]" };
+        lines.push((
+            format!(" {mark} {:<30} {}", item.label, item.help),
+            i == ui.selected,
+            false,
+        ));
+    }
+    let more = if settings::ITEMS.len() > visible {
+        format!("  ({}/{})", ui.selected + 1, settings::ITEMS.len())
+    } else {
+        String::new()
+    };
+    let footer = if ui.status.is_empty() {
+        format!("Up/Down move, Space/Enter toggle, Esc close{more}")
+    } else {
+        format!("{}{more}", ui.status)
+    };
+    vulkan::Panel {
+        title: "OpenTTY Settings".to_string(),
+        lines,
+        footer,
+    }
+}
+
+/// Routes keyboard bytes into the search bar while it is open.
+fn handle_search_input(term: &mut crate::terminal::Terminal, bytes: &[u8]) {
+    match bytes {
+        [0x1B] => term.search.close(),
+        [b'\r'] => term.search_step(true),
+        [0x7F] | [0x08] => {
+            term.search.backspace();
+            term.search_refresh();
+        }
+        [0x1B, 0x7F] | [0x1B, 0x08] | [0x17] => {
+            term.search.backspace_word();
+            term.search_refresh();
+        }
+        // ignore escape sequences (arrows, function keys) and other control input
+        b if b.first() == Some(&0x1B) => {}
+        b => {
+            if let Ok(text) = std::str::from_utf8(b) {
+                for c in text.chars() {
+                    term.search.push_char(c);
+                }
+                term.search_refresh();
+            }
+        }
+    }
+    term.dirty = true;
 }
 
 fn drain_pty(
@@ -679,9 +933,98 @@ fn drain_pty(
     }
 
     if !terminal.term.pty_replies.is_empty() {
-        let replies: Vec<u8> = terminal.term.pty_replies.drain(..).collect();
+        let replies: Vec<u8> = std::mem::take(&mut terminal.term.pty_replies);
         let _ = pty.queue_write(&replies);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod settings_flow_tests {
+    use super::*;
+    use crate::terminal::grid::CursorStyle;
+
+    fn term() -> crate::terminal::TerminalState {
+        crate::terminal::TerminalState::new(80, 24, 100, CursorStyle::Block)
+    }
+
+    /// One sequential test: it changes XDG_CONFIG_HOME, which is process-global.
+    #[test]
+    fn settings_screen_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("opentty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: only this test touches the environment, and it runs the whole flow itself.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        let conf = dir.join("opentty").join("opentty.conf");
+
+        let mut config = Config::default();
+        let mut ts = term();
+        let mut ui = settings::SettingsUi::default();
+        ui.open();
+        assert!(ui.open);
+
+        // first item is hyperlinks: toggle it off with Space
+        assert_eq!(settings::ITEMS[0].key, "hyperlinks");
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b" ");
+        assert!(!config.hyperlinks);
+        assert!(!ts.term.features.hyperlinks, "core feature must follow immediately");
+        let saved = std::fs::read_to_string(&conf).unwrap();
+        assert!(saved.contains("hyperlinks = false"), "{saved}");
+        assert!(ui.status.contains("saved"), "{}", ui.status);
+
+        // navigate down with the arrow key and toggle with Enter
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"\x1b[B");
+        assert_eq!(ui.selected, 1);
+        let key1 = settings::ITEMS[1].key;
+        let before = (settings::ITEMS[1].get)(&config);
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"\r");
+        assert_eq!((settings::ITEMS[1].get)(&config), !before);
+
+        // wrap around upwards, and vi keys
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"k");
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"k");
+        assert_eq!(ui.selected, settings::ITEMS.len() - 1);
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"j");
+        assert_eq!(ui.selected, 0);
+
+        // unknown keys change nothing
+        let snapshot = format!("{config:?}");
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"x");
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"\x1b[Z");
+        assert_eq!(snapshot, format!("{config:?}"));
+        assert!(ui.open);
+
+        // reloading the config file reproduces the toggles (round trip through the real parser)
+        let reloaded = Config::load();
+        assert!(!reloaded.hyperlinks);
+        assert_eq!((settings::ITEMS[1].get)(&reloaded), !before, "{key1}");
+
+        // Esc and q close
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"\x1b");
+        assert!(!ui.open);
+        ui.open();
+        handle_settings_input(&mut ui, &mut config, &mut ts.term, b"q");
+        assert!(!ui.open);
+
+        // existing user config content survives a save
+        std::fs::write(&conf, "# mine\nshell = /bin/zsh\nfont_size_pt = 12 # big\n").unwrap();
+        save_setting("search", false).unwrap();
+        let text = std::fs::read_to_string(&conf).unwrap();
+        assert!(text.contains("# mine") && text.contains("shell = /bin/zsh") && text.contains("font_size_pt = 12 # big"));
+        assert!(text.contains("search = false"));
+        assert!(!conf.with_extension("conf.tmp").exists(), "temp file left behind");
+
+        // panel rendering data is sane for tiny and large terminals
+        for rows in [1usize, 3, 5, 24, 80] {
+            let mut ui = settings::SettingsUi::default();
+            ui.open();
+            ui.selected = settings::ITEMS.len() - 1;
+            let panel = build_settings_panel(&mut ui, &config, rows);
+            assert!(!panel.lines.is_empty());
+            assert!(panel.lines.iter().any(|l| l.1), "selected row must be visible at rows={rows}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

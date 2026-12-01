@@ -9,6 +9,8 @@ pub enum KeyAction {
     ScrollLines(isize),
     Copy,
     Paste,
+    Find,
+    FindPrev,
     Zoom(f32),
     ResetZoom,
 }
@@ -115,6 +117,18 @@ impl XkbInput {
         })
     }
 
+    pub fn is_ctrl_active(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
+        })
+    }
+
+    pub fn is_alt_active(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE)
+        })
+    }
+
     pub fn set_repeat_info(&mut self, rate: i32, delay: i32) {
         self.repeat.rate_hz = rate;
         self.repeat.delay_ms = delay;
@@ -127,6 +141,8 @@ impl XkbInput {
             Some(
                 KeyAction::Copy
                     | KeyAction::Paste
+                    | KeyAction::Find
+                    | KeyAction::FindPrev
                     | KeyAction::Zoom(_)
                     | KeyAction::ResetZoom
             )
@@ -189,6 +205,7 @@ impl XkbInput {
             match keysym.raw() {
                 0x63 | 0x43 => return Some(KeyAction::Copy),  // Ctrl+Shift+C
                 0x76 | 0x56 => return Some(KeyAction::Paste), // Ctrl+Shift+V
+                0x66 | 0x46 => return Some(KeyAction::Find),  // Ctrl+Shift+F
                 _ => {}
             }
         }
@@ -217,6 +234,9 @@ impl XkbInput {
             + if ctrl { 4 } else { 0 };
 
         let special: Option<Vec<u8>> = match keysym {
+            Keysym::Return | Keysym::KP_Enter if shift && !alt && !ctrl => {
+                return Some(KeyAction::FindPrev);
+            }
             Keysym::Return | Keysym::KP_Enter => {
                 Some(if alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() })
             }

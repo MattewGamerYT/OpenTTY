@@ -129,19 +129,32 @@ pub fn parse_uri_list_for_terminal(raw: &[u8], shell_quote: bool) -> String {
     items.join(" ")
 }
 
+/// Drops C0/C1 control characters that could drive the shell or terminal (ESC, Ctrl-C, DEL, CSI...).
+/// Tab and line breaks are kept (newlines become CR below).
+fn is_unsafe_paste_char(c: char) -> bool {
+    match c {
+        '\t' | '\n' | '\r' => false,
+        c if (c as u32) < 0x20 => true,
+        '\u{7f}' => true,
+        c if (0x80..=0x9f).contains(&(c as u32)) => true,
+        _ => false,
+    }
+}
+
 pub fn normalize_pasted_text(raw: &[u8], bracketed_paste: bool) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw);
     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    // Strip control characters in both modes: in bracketed mode this also stops a payload from
+    // closing the bracket early with ESC[201~; in plain mode it stops raw ESC / Ctrl-C injection.
+    let safe: String = normalized.chars().filter(|&c| !is_unsafe_paste_char(c)).collect();
     if bracketed_paste {
-        // Strip embedded ESC sequences from untrusted clipboard content so it cannot break out of \x1b[201~.
-        let safe: String = normalized.chars().filter(|&c| c != '\x1b').collect();
         let mut out = Vec::with_capacity(safe.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
         out.extend_from_slice(safe.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
-        normalized.into_bytes()
+        safe.into_bytes()
     }
 }
 
@@ -223,4 +236,20 @@ pub fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+pub fn encode_base64_for_test(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
 }

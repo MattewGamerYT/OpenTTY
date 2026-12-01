@@ -1,4 +1,3 @@
-use std::ffi::CStr;
 use std::io::Cursor;
 
 use ash::vk;
@@ -120,8 +119,8 @@ impl GlyphPipeline {
         let vert_module = create_shader_module(device, VERT_SPV)?;
         let frag_module = create_shader_module(device, FRAG_SPV)?;
 
-        let vert_entry = CStr::from_bytes_with_nul(b"vs_main\0").unwrap();
-        let frag_entry = CStr::from_bytes_with_nul(b"fs_main\0").unwrap();
+        let vert_entry = c"vs_main";
+        let frag_entry = c"fs_main";
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()

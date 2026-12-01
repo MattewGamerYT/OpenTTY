@@ -16,6 +16,7 @@ pub struct Pty {
     child: Child,
     write_buf: Vec<u8>,
     write_offset: usize,
+    eof: bool,
 }
 
 impl Pty {
@@ -78,7 +79,9 @@ impl Pty {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "OpenTTY")
-            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+            .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+            // lets prompts and scripts adapt to the shell without guessing
+            .env("OPENTTY_SHELL", crate::shell::classify(shell).name());
 
         // Safety: runs in the forked child immediately prior to execvp.
         unsafe {
@@ -138,7 +141,31 @@ impl Pty {
             child,
             write_buf: Vec::with_capacity(4096),
             write_offset: 0,
+            eof: false,
         })
+    }
+
+    /// The program the user is interacting with (the shell, or whatever it is running).
+    ///
+    /// `tcgetpgrp` on the master is exact where the kernel supports it, but some environments
+    /// answer ENOTTY, so fall back to following the newest child chain from our shell process.
+    pub fn foreground_pid(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        // SAFETY: tcgetpgrp only reads state of an open terminal fd.
+        let pg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if pg > 0 {
+            return pg;
+        }
+        crate::shell::deepest_descendant(self.child.id() as i32)
+    }
+
+    /// Kind of shell at the prompt, if the foreground program is a shell.
+    pub fn foreground_shell(&self) -> Option<crate::shell::ShellKind> {
+        let name = crate::shell::foreground_program(self.foreground_pid())?;
+        match crate::shell::classify(&name) {
+            crate::shell::ShellKind::Other => None,
+            kind => Some(kind),
+        }
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
@@ -164,8 +191,18 @@ impl Pty {
             Ok(n) => Ok(n),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(0),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(0),
+            // Linux returns EIO on the master once every slave fd is closed (child exited): that is EOF.
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                self.eof = true;
+                Ok(0)
+            }
             Err(err) => Err(err),
         }
+    }
+
+    /// True once the slave side has hung up and all buffered output was read.
+    pub fn is_eof(&self) -> bool {
+        self.eof
     }
 
     pub fn has_pending_writes(&self) -> bool {
@@ -214,3 +251,94 @@ impl Pty {
         self.child.try_wait()
     }
 }
+
+#[cfg(test)]
+mod tests_audit {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn read_all(p: &mut Pty, secs: u64) -> (Vec<u8>, Option<io::Error>) {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            match p.read_nonblocking(&mut buf) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => return (out, Some(e)),
+            }
+        }
+        (out, None)
+    }
+
+    #[test]
+    fn child_gets_opentty_shell_env_for_the_launched_shell() {
+        for (shell, want) in [("/bin/sh", "posix"), ("/usr/bin/bash", "bash")] {
+            if !std::path::Path::new(shell).exists() { continue; }
+            let mut p = Pty::spawn(shell, 80, 24, 0, 0).expect("spawn");
+            p.queue_write(b"echo SHELLKIND=$OPENTTY_SHELL=; exit\n").unwrap();
+            let (out, _) = read_all(&mut p, 3);
+            let s = String::from_utf8_lossy(&out);
+            assert!(s.contains(&format!("SHELLKIND={want}=")), "{shell}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn foreground_shell_tracks_a_nested_shell() {
+        if !std::path::Path::new("/usr/bin/bash").exists() { return; }
+        let mut p = Pty::spawn("/bin/sh", 80, 24, 0, 0).expect("spawn");
+        let (_, _) = read_all(&mut p, 1);
+        let first = p.foreground_shell();
+        assert_eq!(first, Some(crate::shell::ShellKind::Posix), "launched /bin/sh");
+        // start bash inside it and wait until it owns the terminal
+        p.queue_write(b"exec bash --norc --noprofile\n").unwrap();
+        let mut seen = None;
+        for _ in 0..40 {
+            let (_, _) = read_all(&mut p, 0);
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = p.flush_writes();
+            let (_, _) = read_all(&mut p, 0);
+            if p.foreground_shell() == Some(crate::shell::ShellKind::Bash) { seen = p.foreground_shell(); break; }
+        }
+        assert_eq!(seen, Some(crate::shell::ShellKind::Bash), "foreground did not become bash");
+        p.queue_write(b"exit\n").unwrap();
+    }
+
+    #[test]
+    fn foreground_shell_is_none_when_a_non_shell_program_runs() {
+        let mut p = Pty::spawn("/bin/sh", 80, 24, 0, 0).expect("spawn");
+        let (_, _) = read_all(&mut p, 1);
+        p.queue_write(b"sleep 5\n").unwrap();
+        let mut saw_none = false;
+        for _ in 0..30 {
+            let _ = p.flush_writes();
+            std::thread::sleep(Duration::from_millis(100));
+            let (_, _) = read_all(&mut p, 0);
+            if p.foreground_shell().is_none() { saw_none = true; break; }
+        }
+        assert!(saw_none, "a running `sleep` must not be reported as a shell");
+        p.queue_write(b"\x03exit\n").unwrap();
+    }
+
+    #[test]
+    fn spawn_echo_and_exit_eio_is_reported_as_error() {
+        let mut p = Pty::spawn("/bin/sh", 80, 24, 0, 0).expect("spawn");
+        p.queue_write(b"echo hello_opentty; exit\n").unwrap();
+        let (out, err) = read_all(&mut p, 3);
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("hello_opentty"), "output lost: {s:?}");
+        eprintln!("terminal read error after exit: {err:?}");
+        // main.rs uses `drain_pty(...)?` -> an EIO here aborts main() with Err
+        assert!(err.is_none(), "read_nonblocking surfaces EIO after child exit: {err:?}");
+        assert!(p.is_eof(), "EOF should be flagged after child exit");
+    }
+
+    #[test]
+    fn winsize_propagates() {
+        let mut p = Pty::spawn("/bin/sh", 100, 40, 0, 0).expect("spawn");
+        p.queue_write(b"stty size; exit\n").unwrap();
+        let (out, _) = read_all(&mut p, 3);
+        assert!(String::from_utf8_lossy(&out).contains("40 100"));
+    }
+}
+

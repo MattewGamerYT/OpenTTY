@@ -29,20 +29,29 @@ pub struct Config {
     pub shell_quote_dropped_paths: bool,
     pub mouse_reporting: bool,
     pub alternate_scroll: bool,
+    pub alt_click_moves_cursor: bool,
+    pub hyperlinks: bool,
+    pub detect_plain_urls: bool,
+    pub search_enabled: bool,
+    pub clipboard_write: bool,
+    pub title_changes: bool,
+    pub color_queries: bool,
+    pub device_reports: bool,
+    pub wide_chars: bool,
     pub default_fg: u32,
     pub default_bg: u32,
     pub cursor_color: u32,
     pub selection_fg: u32,
     pub selection_bg: u32,
+    pub search_match_bg: u32,
+    pub search_current_bg: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let shell = if PathBuf::from("/usr/bin/fish").exists() {
-            "/usr/bin/fish".to_string()
-        } else {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
-        };
+        // Respect the user's own choice ($SHELL, then their login shell) instead of whichever
+        // shell happens to be installed.
+        let shell = crate::shell::detect_login_shell();
 
         Self {
             app_id: "org.opentty.OpenTTY".to_string(),
@@ -77,12 +86,23 @@ impl Default for Config {
             shell_quote_dropped_paths: true,
             mouse_reporting: true,
             alternate_scroll: true,
+            alt_click_moves_cursor: true,
+            hyperlinks: true,
+            detect_plain_urls: true,
+            search_enabled: true,
+            clipboard_write: true,
+            title_changes: true,
+            color_queries: true,
+            device_reports: true,
+            wide_chars: true,
             // KDE Konsole Breeze palette (RGBA8)
             default_fg: 0xFCFC_FCFF,
             default_bg: 0x2326_29FF,
             cursor_color: 0xEFF0_F1FF,
             selection_fg: 0xFCFC_FCFF,
             selection_bg: 0x2D5F_85FF,
+            search_match_bg: 0x7A5C00FF,
+            search_current_bg: 0xF67400FF,
         }
     }
 }
@@ -111,6 +131,15 @@ impl Config {
             let key = raw_key.trim();
             let val = raw_val.trim().trim_matches('"').trim_matches('\'');
 
+            if let Some(item) = crate::settings::ITEMS.iter().find(|i| i.key == key) {
+                if let Some(b) = parse_bool(val) {
+                    (item.set)(&mut cfg, b);
+                } else {
+                    log::warn!("{}:{}: '{key}' expects true/false", path.display(), line_no + 1);
+                }
+                continue;
+            }
+
             match key {
                 "shell" if !val.is_empty() => cfg.shell = val.to_string(),
                 "title" if !val.is_empty() => cfg.title = val.to_string(),
@@ -120,11 +149,6 @@ impl Config {
                 "font_size_pt" => {
                     if let Ok(v) = val.parse::<f32>() {
                         cfg.font_size_pt = v.clamp(6.0, 48.0);
-                    }
-                }
-                "auto_zoom" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.auto_zoom = b;
                     }
                 }
                 "auto_zoom_min_pt" => {
@@ -178,44 +202,9 @@ impl Config {
                     "underline" => cfg.cursor_style = CursorStyle::Underline,
                     _ => log::warn!("{}:{}: unknown cursor_style '{val}'", path.display(), line_no + 1),
                 },
-                "cursor_blink" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.cursor_blink = b;
-                    }
-                }
                 "cursor_blink_ms" => {
                     if let Ok(v) = val.parse::<u64>() {
                         cfg.cursor_blink_ms = v.clamp(150, 2000);
-                    }
-                }
-                "copy_on_select" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.copy_on_select = b;
-                    }
-                }
-                "strip_trailing_spaces_on_copy" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.strip_trailing_spaces_on_copy = b;
-                    }
-                }
-                "bracketed_paste" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.bracketed_paste = b;
-                    }
-                }
-                "shell_quote_dropped_paths" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.shell_quote_dropped_paths = b;
-                    }
-                }
-                "mouse_reporting" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.mouse_reporting = b;
-                    }
-                }
-                "alternate_scroll" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.alternate_scroll = b;
                     }
                 }
                 "default_fg" => {
@@ -238,9 +227,24 @@ impl Config {
                         cfg.selection_fg = c;
                     }
                 }
+                "search_match_bg" => {
+                    if let Some(c) = parse_hex_rgba(val) {
+                        cfg.search_match_bg = c;
+                    }
+                }
+                "search_current_bg" => {
+                    if let Some(c) = parse_hex_rgba(val) {
+                        cfg.search_current_bg = c;
+                    }
+                }
                 "selection_bg" => {
                     if let Some(c) = parse_hex_rgba(val) {
                         cfg.selection_bg = c;
+                    }
+                }
+                "search_enabled" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.search_enabled = b;
                     }
                 }
                 _ => {
@@ -251,9 +255,22 @@ impl Config {
 
         cfg
     }
+
+    pub fn core_features(&self) -> crate::settings::CoreFeatures {
+        crate::settings::CoreFeatures {
+            hyperlinks: self.hyperlinks,
+            detect_plain_urls: self.detect_plain_urls,
+            search_enabled: self.search_enabled,
+            clipboard_write: self.clipboard_write,
+            title_changes: self.title_changes,
+            color_queries: self.color_queries,
+            device_reports: self.device_reports,
+            wide_chars: self.wide_chars,
+        }
+    }
 }
 
-fn config_file_path() -> Option<PathBuf> {
+pub fn config_file_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("opentty").join("opentty.conf"));
     }

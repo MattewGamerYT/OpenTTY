@@ -2,7 +2,7 @@ pub mod atlas;
 pub mod pipeline;
 pub mod swapchain;
 
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 
 use ash::vk;
 
@@ -21,9 +21,63 @@ use self::swapchain::{SwapchainState, choose_surface_format, create_render_pass}
 
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
+/// Colours and decorations of one style, resolved once per frame.
+#[derive(Clone, Copy)]
+struct ResolvedStyle {
+    fg: u32,
+    bg: u32,
+    deco_flags: u32,
+    bold: bool,
+    italic: bool,
+}
+
+impl ResolvedStyle {
+    fn new(st: crate::terminal::cell::Style, config: &Config) -> Self {
+        use crate::terminal::color::Color;
+        let fg_color = match st.fg {
+            Color::Indexed(idx) if st.attrs.bold() && idx < 8 => Color::Indexed(idx + 8),
+            other => other,
+        };
+        let mut fg = resolve_rgba(fg_color, config.default_fg, config.default_bg);
+        let mut bg = resolve_rgba(st.bg, config.default_fg, config.default_bg);
+        if st.attrs.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if st.attrs.dim() {
+            fg = dim_rgba(fg);
+        }
+        if st.attrs.hidden() {
+            fg = bg;
+        }
+        let mut deco_flags = 0;
+        if st.attrs.underline() {
+            deco_flags |= FLAG_UNDERLINE;
+        }
+        if st.attrs.strikethrough() {
+            deco_flags |= FLAG_STRIKETHROUGH;
+        }
+        Self { fg, bg, deco_flags, bold: st.attrs.bold(), italic: st.attrs.italic() }
+    }
+}
+
+/// Extra things drawn on top of the terminal grid. Plain data: the renderer never mutates app state.
+#[derive(Default)]
+pub struct Overlay {
+    /// Link under the pointer while Ctrl is held: drawn underlined. (row, first col, last col)
+    pub hover_link: Option<(usize, usize, usize)>,
+    /// In-terminal settings screen, if open.
+    pub panel: Option<Panel>,
+}
+
+pub struct Panel {
+    pub title: String,
+    /// (text, selected, dim)
+    pub lines: Vec<(String, bool, bool)>,
+    pub footer: String,
+}
+
 struct FrameSync {
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     command_buffer: vk::CommandBuffer,
     instance_buffer: vk::Buffer,
@@ -47,6 +101,9 @@ pub struct VulkanRenderer {
     atlas: GlyphAtlas,
     pipeline: GlyphPipeline,
     frames: Vec<FrameSync>,
+    /// One per swapchain image: the presentation engine may still hold the semaphore of an image
+    /// after the frame slot that signaled it has been reused.
+    render_finished: Vec<vk::Semaphore>,
     current_frame: usize,
     instances_scratch: Vec<CellInstance>,
 }
@@ -61,8 +118,8 @@ impl VulkanRenderer {
         let entry = unsafe { ash::Entry::load() }
             .map_err(|e| format!("failed to load Vulkan ICD loader: {e}"))?;
 
-        let app_name = CStr::from_bytes_with_nul(b"OpenTTY\0").unwrap();
-        let engine_name = CStr::from_bytes_with_nul(b"OpenTTY\0").unwrap();
+        let app_name = c"OpenTTY";
+        let engine_name = c"OpenTTY";
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
             .application_version(vk::make_api_version(0, 0, 1, 0))
@@ -153,8 +210,6 @@ impl VulkanRenderer {
                 vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
             let image_available = unsafe { device.create_semaphore(&sem_info, None) }
                 .map_err(|e| format!("create_semaphore failed: {e}"))?;
-            let render_finished = unsafe { device.create_semaphore(&sem_info, None) }
-                .map_err(|e| format!("create_semaphore failed: {e}"))?;
             let in_flight = unsafe { device.create_fence(&fence_info, None) }
                 .map_err(|e| format!("create_fence failed: {e}"))?;
 
@@ -163,7 +218,6 @@ impl VulkanRenderer {
 
             frames.push(FrameSync {
                 image_available,
-                render_finished,
                 in_flight,
                 command_buffer: cmd,
                 instance_buffer,
@@ -173,7 +227,7 @@ impl VulkanRenderer {
             });
         }
 
-        Ok(Self {
+        let mut this = Self {
             _entry: entry,
             instance,
             surface_loader,
@@ -188,9 +242,29 @@ impl VulkanRenderer {
             atlas,
             pipeline,
             frames,
+            render_finished: Vec::new(),
             current_frame: 0,
             instances_scratch: Vec::with_capacity(8192),
-        })
+        };
+        this.rebuild_render_finished()?;
+        Ok(this)
+    }
+
+    fn rebuild_render_finished(&mut self) -> Result<(), String> {
+        unsafe {
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
+            let info = vk::SemaphoreCreateInfo::default();
+            for _ in 0..self.swapchain.images.len() {
+                let sem = self
+                    .device
+                    .create_semaphore(&info, None)
+                    .map_err(|e| format!("create_semaphore failed: {e}"))?;
+                self.render_finished.push(sem);
+            }
+        }
+        Ok(())
     }
 
     pub fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -213,6 +287,7 @@ impl VulkanRenderer {
             height.max(1),
             old,
         )?;
+        self.rebuild_render_finished()?;
         Ok(())
     }
 
@@ -220,6 +295,7 @@ impl VulkanRenderer {
         self.atlas.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_and_present(
         &mut self,
         terminal: &Terminal,
@@ -227,12 +303,12 @@ impl VulkanRenderer {
         config: &Config,
         scale_factor: f32,
         cursor_blink_visible: bool,
+        overlay: &Overlay,
         mut on_before_present: impl FnMut(),
     ) -> Result<bool, String> {
         let frame_idx = self.current_frame;
         let in_flight = self.frames[frame_idx].in_flight;
         let image_available = self.frames[frame_idx].image_available;
-        let render_finished = self.frames[frame_idx].render_finished;
         let cmd = self.frames[frame_idx].command_buffer;
 
         unsafe {
@@ -250,17 +326,18 @@ impl VulkanRenderer {
             )
         };
 
-        let image_index = match acquire {
-            Ok((idx, _suboptimal)) => idx,
+        let (image_index, acquire_suboptimal) = match acquire {
+            Ok((idx, suboptimal)) => (idx, suboptimal),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(true),
             Err(e) => return Err(format!("acquire_next_image failed: {e}")),
         };
+        let render_finished = self.render_finished[image_index as usize];
 
         // Reset saturated glyph atlas only at frame boundary before building instances.
         self.atlas.clear_if_saturated();
 
         // Build per-cell instances on CPU and copy to persistent mapped buffer.
-        self.build_cell_instances(terminal, font, config, scale_factor, cursor_blink_visible);
+        self.build_cell_instances(terminal, font, config, scale_factor, cursor_blink_visible, overlay);
         let instance_count = self.instances_scratch.len();
 
         if instance_count > self.frames[frame_idx].instance_capacity {
@@ -427,7 +504,7 @@ impl VulkanRenderer {
         self.current_frame = (self.current_frame + 1) % MAX_FRAMES_IN_FLIGHT;
 
         match present_res {
-            Ok(suboptimal) => Ok(suboptimal),
+            Ok(suboptimal) => Ok(suboptimal || acquire_suboptimal),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
             Err(e) => Err(format!("queue_present failed: {e}")),
         }
@@ -440,6 +517,7 @@ impl VulkanRenderer {
         config: &Config,
         scale_factor: f32,
         cursor_blink_visible: bool,
+        overlay: &Overlay,
     ) {
         self.instances_scratch.clear();
         let grid = terminal.active_grid();
@@ -451,9 +529,12 @@ impl VulkanRenderer {
         let baseline = metrics.baseline;
 
         let cursor_visible =
-            grid.cursor.visible && grid.scroll_offset == 0 && cursor_blink_visible;
+            terminal.cursor_visible && grid.scroll_offset == 0 && cursor_blink_visible;
         let cursor_row = grid.cursor.row;
         let cursor_col = grid.cursor.col;
+
+        // Colours depend only on the style id, so resolve each style once per frame.
+        let mut resolved: Vec<Option<ResolvedStyle>> = vec![None; crate::terminal::cell::MAX_STYLES];
 
         for row_idx in 0..grid.rows {
             let Some(row) = terminal.visible_row(row_idx) else {
@@ -462,45 +543,44 @@ impl VulkanRenderer {
             let cell_y = pad + (row_idx as f32) * ch;
             let abs_row = base_abs_row + row_idx;
 
+            #[allow(clippy::needless_range_loop)]
             for col_idx in 0..grid.cols.min(row.cells.len()) {
                 let cell = row.cells[col_idx];
                 let cell_x = pad + (col_idx as f32) * cw;
+                let span = if cell.wide() { 2.0 } else { 1.0 };
 
-                let fg_color = match cell.fg {
-                    crate::terminal::color::Color::Indexed(idx)
-                        if cell.flags.bold && idx < 8 =>
-                    {
-                        crate::terminal::color::Color::Indexed(idx + 8)
+                let sid = cell.style_id() as usize;
+                let rs = match resolved[sid] {
+                    Some(r) => r,
+                    None => {
+                        let r = ResolvedStyle::new(grid.styles.get(sid as u16), config);
+                        resolved[sid] = Some(r);
+                        r
                     }
-                    other => other,
                 };
-                let mut fg = resolve_rgba(fg_color, config.default_fg, config.default_bg);
-                let mut bg = resolve_rgba(cell.bg, config.default_fg, config.default_bg);
-                if cell.flags.inverse {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.flags.dim {
-                    fg = dim_rgba(fg);
-                }
-                if cell.flags.hidden {
-                    fg = bg;
-                }
+                let (mut fg, mut bg) = (rs.fg, rs.bg);
 
                 let is_selected = terminal.is_cell_selected(abs_row, col_idx);
+                let search = &terminal.search;
+                if search.active && search.is_match_cell(abs_row, col_idx) {
+                    bg = if search.is_current_cell(abs_row, col_idx) {
+                        config.search_current_bg
+                    } else {
+                        config.search_match_bg
+                    };
+                    fg = config.default_fg;
+                }
                 if is_selected {
                     fg = config.selection_fg;
                     bg = config.selection_bg;
                 }
 
-                let mut flags = 0u32;
-                if cell.flags.underline {
-                    flags |= FLAG_UNDERLINE;
-                }
-                if cell.flags.strikethrough {
-                    flags |= FLAG_STRIKETHROUGH;
-                }
+                let mut flags = rs.deco_flags;
 
                 let is_cursor = cursor_visible && row_idx == cursor_row && col_idx == cursor_col;
+                if cell.wide_spacer() && !is_cursor {
+                    continue;
+                }
                 if is_cursor {
                     flags |= match grid.cursor.style {
                         CursorStyle::Block => FLAG_CURSOR_BLOCK,
@@ -509,16 +589,25 @@ impl VulkanRenderer {
                     };
                 }
 
+                if let Some((hr, hs, he)) = overlay.hover_link
+                    && hr == row_idx
+                    && col_idx >= hs
+                    && col_idx <= he
+                {
+                    flags |= FLAG_UNDERLINE;
+                }
+
                 // Skip completely blank default-background cells with no decorations, selection, or cursor.
-                if cell.ch == ' ' && bg == config.default_bg && flags == 0 && !is_selected {
+                if cell.ch() == ' ' && bg == config.default_bg && flags == 0 && !is_selected {
                     continue;
                 }
 
-                let (glyph_rect, uv_rect) = if cell.ch != ' ' && !cell.ch.is_control() {
+                let ch_c = cell.ch();
+                let (glyph_rect, uv_rect) = if ch_c != ' ' && !ch_c.is_control() {
                     let key = GlyphKey {
-                        ch: cell.ch,
-                        bold: cell.flags.bold,
-                        italic: cell.flags.italic,
+                        ch: ch_c,
+                        bold: rs.bold,
+                        italic: rs.italic,
                     };
                     let entry = self.atlas.get_or_insert(font, key);
                     if entry.width > 0.0 && entry.height > 0.0 {
@@ -533,7 +622,7 @@ impl VulkanRenderer {
                 };
 
                 self.instances_scratch.push(CellInstance {
-                    cell_rect: [cell_x, cell_y, cw, ch],
+                    cell_rect: [cell_x, cell_y, cw * span, ch],
                     glyph_rect,
                     uv_rect,
                     fg_rgba: fg,
@@ -543,6 +632,128 @@ impl VulkanRenderer {
                 });
             }
         }
+
+        if let Some(panel) = &overlay.panel {
+            self.push_panel(panel, font, config, pad, cw, ch, baseline, grid.cols, grid.rows);
+        } else if terminal.search.active && grid.rows > 1 {
+            let search = &terminal.search;
+            let status = if search.query.is_empty() {
+                String::new()
+            } else if search.matches.is_empty() {
+                "  no matches".to_string()
+            } else {
+                format!("  {}/{}", search.current.map_or(0, |i| i + 1), search.matches.len())
+            };
+            let text = format!(" Find: {}\u{2582}{}", search.query, status);
+            self.push_text_row(
+                &text, font, config, pad, cw, ch, baseline, grid.cols, grid.rows - 1,
+                config.selection_fg, config.selection_bg, true,
+            );
+        }
+    }
+
+    /// Draws one row of text with a solid background over the grid, using the normal glyph pipeline.
+    /// `keep_tail` keeps the end of an over-long string visible (search query), else the start.
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_row(
+        &mut self,
+        text: &str,
+        font: &mut FontEngine,
+        config: &Config,
+        pad: f32,
+        cw: f32,
+        ch: f32,
+        baseline: f32,
+        cols: usize,
+        row_idx: usize,
+        fg: u32,
+        bg: u32,
+        keep_tail: bool,
+    ) {
+        use unicode_width::UnicodeWidthChar;
+        // Expand to one entry per cell; wide glyphs take two cells (second one blank).
+        let mut cells: Vec<char> = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            match c.width() {
+                Some(2) => {
+                    cells.push(c);
+                    cells.push(' ');
+                }
+                Some(0) | None => {}
+                _ => cells.push(c),
+            }
+        }
+        let skip = if keep_tail { cells.len().saturating_sub(cols) } else { 0 };
+        let cell_y = pad + (row_idx as f32) * ch;
+        for col_idx in 0..cols {
+            let c = cells.get(skip + col_idx).copied().unwrap_or(' ');
+            let (glyph_rect, uv_rect) = if c != ' ' {
+                let key = GlyphKey { ch: c, bold: false, italic: false };
+                let entry = self.atlas.get_or_insert(font, key);
+                if entry.width > 0.0 && entry.height > 0.0 {
+                    (
+                        [entry.xmin, baseline - entry.height - entry.ymin, entry.width, entry.height],
+                        entry.uv_rect,
+                    )
+                } else {
+                    ([0.0; 4], [0.0; 4])
+                }
+            } else {
+                ([0.0; 4], [0.0; 4])
+            };
+            self.instances_scratch.push(CellInstance {
+                cell_rect: [pad + (col_idx as f32) * cw, cell_y, cw, ch],
+                glyph_rect,
+                uv_rect,
+                fg_rgba: fg,
+                bg_rgba: bg,
+                flags: 0,
+                cursor_rgba: config.cursor_color,
+            });
+        }
+    }
+
+    /// Settings screen: a full-width panel (title, items, footer) centred vertically.
+    #[allow(clippy::too_many_arguments)]
+    fn push_panel(
+        &mut self,
+        panel: &Panel,
+        font: &mut FontEngine,
+        config: &Config,
+        pad: f32,
+        cw: f32,
+        ch: f32,
+        baseline: f32,
+        cols: usize,
+        rows: usize,
+    ) {
+        let total = panel.lines.len() + 2; // title + footer
+        let first = rows.saturating_sub(total) / 2;
+        let bg = config.default_bg;
+        let fg = config.default_fg;
+        let accent_bg = config.selection_bg;
+        let accent_fg = config.selection_fg;
+        let dim = 0x8C8C_8CFFu32;
+        let mut row = first;
+        let put = |this: &mut Self, text: &str, fg, bg, row: usize, font: &mut FontEngine| {
+            if row < rows {
+                this.push_text_row(text, font, config, pad, cw, ch, baseline, cols, row, fg, bg, false);
+            }
+        };
+        put(self, &format!(" {} ", panel.title), accent_fg, accent_bg, row, font);
+        row += 1;
+        for (text, selected, is_dim) in &panel.lines {
+            let (f, b) = if *selected {
+                (accent_fg, accent_bg)
+            } else if *is_dim {
+                (dim, bg)
+            } else {
+                (fg, bg)
+            };
+            put(self, text, f, b, row, font);
+            row += 1;
+        }
+        put(self, &format!(" {}", panel.footer), dim, bg, row, font);
     }
 }
 
@@ -555,8 +766,10 @@ impl Drop for VulkanRenderer {
                 self.device.destroy_buffer(frame.instance_buffer, None);
                 self.device.free_memory(frame.instance_memory, None);
                 self.device.destroy_fence(frame.in_flight, None);
-                self.device.destroy_semaphore(frame.render_finished, None);
                 self.device.destroy_semaphore(frame.image_available, None);
+            }
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
             }
             self.pipeline.destroy(&self.device);
             self.atlas.destroy(&self.device);
