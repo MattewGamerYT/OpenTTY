@@ -1,0 +1,4 @@
+# Portable baseline so the binary (and the AppImage) runs on any x86-64 CPU from ~2009 onwards.
+# For a build tuned to your own machine only:  RUSTFLAGS="-C target-cpu=native" cargo build --release
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenTTY
+GenericName=Terminal Emulator
+Comment=GPU-accelerated Wayland + Vulkan terminal
+Exec=opentty
+Icon=opentty
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;
+StartupWMClass=org.opentty.OpenTTY
+Terminal=false
